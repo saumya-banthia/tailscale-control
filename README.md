@@ -28,5 +28,6 @@ So its a win-win.
 - [Support for alt-installation option Nix added](https://github.com/saumya-banthia/tailscale-control/pull/9)
 - [QoL Improvements: Custom login server and up flags](https://github.com/saumya-banthia/tailscale-control/issues/11)
 - [Hostnames for Exit Nodes](https://github.com/saumya-banthia/tailscale-control/issues/14)
+- [Connection type (direct/DERP) and latency in Device Status](https://github.com/saumya-banthia/tailscale-control/pull/25)
 
 ### Features To be added:

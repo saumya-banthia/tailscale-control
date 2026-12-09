@@ -1,3 +1,5 @@
+import asyncio
+import json
 import subprocess
 import decky_plugin
 import os
@@ -114,30 +116,70 @@ class Plugin:
         Get the status of Tailscale devices.
 
         Returns:
-            dict: A dictionary containing the name and status of Tailscale devices.
+            list: One dict per device with name, ip, status (self/active/idle/offline)
+            and, for active peers, connection ("direct", "DERP(<region>)", "peer-relay").
         """
         try:
-            output = subprocess.check_output(
-                ["tailscale", "status"], timeout=10, text=True
-            )
-            lines = [elem for elem in output.splitlines() if len(elem) != 0]
-            output_dict = {
-                # "ip": [],
-                "name": [],
-                # "type": [],
-                "status": [],
-            }
-            for line in lines:
-                parts = line.split()
-                # check if first part is an ip address
-                if not parts[0].count(".") == 3:
-                    continue
-                # output_dict["ip"].append(parts[0])
-                output_dict["name"].append(parts[1])
-                # output_dict["type"].append(parts[3])
-                output_dict["status"].append(parts[4].replace(";", ""))
-            logger.debug(output)
-            logger.debug(output_dict)
-            return output_dict
+            return await _get_devices()
         except Exception as e:
             logger.error(e, "error")
+
+    async def ping_active_peers(self):
+        """
+        Ping each active peer once.
+        Idle peers are skipped, since pinging them would wake the connection up.
+
+        Returns:
+            dict: ip -> latency in ms, or None if there was no reply.
+        """
+        try:
+            ips = [d["ip"] for d in await _get_devices() if d["status"] == "active"]
+            return dict(zip(ips, await asyncio.gather(*map(_ping, ips))))
+        except Exception as e:
+            logger.error(e, "error")
+
+
+async def _get_devices():
+    proc = await asyncio.create_subprocess_exec(
+        "tailscale", "status", "--json", stdout=asyncio.subprocess.PIPE
+    )
+    output, _ = await asyncio.wait_for(proc.communicate(), timeout=10)
+    status = json.loads(output)
+    peers = (status.get("Peer") or {}).values()
+    nodes = [status["Self"]] + sorted(peers, key=lambda p: p.get("DNSName", ""))
+    devices = []
+    for node in nodes:
+        if node is status["Self"]:
+            state = "self"
+        elif not node.get("Online"):
+            state = "offline"
+        else:
+            state = "active" if node.get("Active") else "idle"
+        connection = ""
+        if state == "active":
+            if node.get("CurAddr"):
+                connection = "direct"
+            elif node.get("PeerRelay"):
+                connection = "peer-relay"
+            else:
+                connection = f"DERP({node.get('Relay')})"
+        devices.append({
+            "name": (node.get("DNSName") or node.get("HostName")).split(".")[0],
+            "ip": (node.get("TailscaleIPs") or [""])[0],
+            "status": state,
+            "connection": connection,
+        })
+    return devices
+
+
+async def _ping(ip):
+    proc = await asyncio.create_subprocess_exec(
+        "tailscale", "ping", "--c=1", "--timeout=2s", "--until-direct=false", ip,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+    )
+    out, _ = await proc.communicate()
+    # Go duration format: "850µs", "12.3ms", "1.2s"
+    match = re.search(r" in ([\d.]+)(µs|ms|s)$", out.decode().strip())
+    if not match:
+        return None
+    return float(match.group(1)) * {"µs": 0.001, "ms": 1, "s": 1000}[match.group(2)]
