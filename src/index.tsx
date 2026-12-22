@@ -17,7 +17,8 @@ import {
 } from "decky-frontend-lib";
 import { VFC,
          useState,
-         useEffect
+         useEffect,
+         useRef
         } from "react";
 import { GiMeshNetwork } from "react-icons/gi";
 import qr from "../assets/qr.svg"
@@ -44,6 +45,8 @@ const Content: VFC<{ serverAPI: ServerAPI }> = ({ serverAPI }) => {
   // TODO: when you have time, see if this can be replaced with ReorderableList
   // https://wiki.deckbrew.xyz/en/api-docs/decky-frontend-lib/custom/components/ReorderableList
   const [ deviceStatus, setDeviceStatus ] = useState<JSX.Element>(<div>Offline</div>);
+  const pings = useRef<{ [ip: string]: number | null }>({});
+  const pingInFlight = useRef<boolean>(false);
 
   function getInitialState(key: string, defaultState:any = 0, paramString:string = 'value') {
     const settingsString = localStorage.getItem(key);
@@ -52,19 +55,6 @@ const Content: VFC<{ serverAPI: ServerAPI }> = ({ serverAPI }) => {
     }
     const storedSettings = JSON.parse(settingsString);
     return storedSettings[paramString] || defaultState;
-  }
-
-  function transposeObject<T>(obj: { [key: string]: T[] }): T[][] {
-    const values = Object.values(obj);
-    const transposed: T[][] = [];
-    for (let i = 0; i < values[0].length; i++) {
-      const row: T[] = [];
-      for (let j = 0; j < values.length; j++) {
-        row.push(values[j][i]);
-      }
-      transposed.push(row);
-    }
-    return transposed;
   }
 
   const togglerAndSetter = async(setter: any, key: string, value: any) => {
@@ -197,32 +187,42 @@ const Content: VFC<{ serverAPI: ServerAPI }> = ({ serverAPI }) => {
   }
 
   const getDeviceStatus = async () => {
-    const data = await serverAPI.callPluginMethod("get_tailscale_device_status", {});
-    if (data.success) {
+    const data = await serverAPI.callPluginMethod<{}, { name: string, ip: string, status: string, connection: string }[]>("get_tailscale_device_status", {});
+    if (data.success && data.result) {
       setDeviceStatus(
-        // TODO: when you have time, see if this can be replaced with ReorderableList
-        // https://wiki.deckbrew.xyz/en/api-docs/decky-frontend-lib/custom/components/ReorderableList
-        <div>
-          <table>
-            <thead>
-              <tr>
-                {Object.keys(data.result).map((key) => (
-                  <th>{key}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {transposeObject(data.result).map((row) => (
-                <tr>
-                  {row.map((value) => (
-                    <td>{value}</td>
-                  ))}
+        <table style={{ width: '100%' }}>
+          <thead>
+            <tr><th>name</th><th>status</th><th>ping</th></tr>
+          </thead>
+          <tbody>
+            {data.result.map((device) => {
+              const ms = device.status === 'active' ? pings.current[device.ip] : undefined;
+              return (
+                <tr key={device.ip} style={{ opacity: device.status === 'offline' ? 0.5 : 1 }}>
+                  <td>{device.name}</td>
+                  <td>{device.connection || device.status}</td>
+                  <td style={{ color: ms == null ? undefined : ms < 50 ? '#5ba32b' : ms < 150 ? '#d9a400' : '#d94126' }}>
+                    {ms === undefined ? '' : ms === null ? 'timeout' : `${Math.round(ms)}ms`}
+                  </td>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+              );
+            })}
+          </tbody>
+        </table>
       );
+    }
+  }
+
+  const pingActivePeers = async () => {
+    var tailscaleState = localStorage.getItem(LOCAL_STORAGE_KEY_TAILSCALE_TOGGLE);
+    // skip this round if the previous ping is still running (slow connection)
+    if (pingInFlight.current || !(tailscaleState && JSON.parse(tailscaleState).value)) return;
+    pingInFlight.current = true;
+    try {
+      const data = await serverAPI.callPluginMethod<{}, { [ip: string]: number | null }>("ping_active_peers", {});
+      if (data.success && data.result) pings.current = data.result;
+    } finally {
+      pingInFlight.current = false;
     }
   }
 
@@ -283,7 +283,9 @@ const Content: VFC<{ serverAPI: ServerAPI }> = ({ serverAPI }) => {
       var is_ts_up = tailscaleState? JSON.parse(tailscaleState).value : false;
       is_ts_up ? (setTailscaleExitNodeIPListDisabled(false), getDeviceStatus()) : (setDeviceStatus(<div>Offline</div>), setTailscaleExitNodeIPListDisabled(true));
     }, 1000);
-    return () => {clearInterval(interval); console.log('unmounted');}
+    pingActivePeers();
+    const pingInterval = setInterval(pingActivePeers, 1000);
+    return () => {clearInterval(interval); clearInterval(pingInterval); console.log('unmounted');}
   }, [serverAPI]);
   
   return (
