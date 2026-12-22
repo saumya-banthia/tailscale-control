@@ -324,6 +324,8 @@ const Content: VFC<{ serverAPI: ServerAPI }> = ({ serverAPI }) => {
           setDeviceStatus(<div>Offline</div>);
           setTailscaleExitNodeIPListDisabled(true);
         }
+      } catch (error) {
+        console.error("Tailscale polling failed:", error);
       } finally {
         isPolling = false;
       }

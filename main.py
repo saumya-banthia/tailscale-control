@@ -23,6 +23,63 @@ os.environ["PATH"] = new_path
 logger.setLevel(logging.DEBUG)  # can be changed to logging.DEBUG for debugging issues
 logger.info("[backend] Settings path: {}".format(settingsDir))
 
+TAILSCALE_CMD_TIMEOUT = 10
+_PROCESS_STOP_TIMEOUT = 1
+
+
+async def _terminate_process(proc):
+    """Stop a subprocess if it is still running and reap it."""
+    if proc is None:
+        return
+    if proc.returncode is None:
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=_PROCESS_STOP_TIMEOUT)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+    try:
+        await proc.wait()
+    except Exception as e:
+        logger.error(e, "error")
+
+
+async def _run_tailscale(*cmd, stdout=None, stderr=None, timeout=None):
+    """
+    Run a tailscale CLI command without blocking the event loop.
+
+    Returns:
+        tuple: (returncode, stdout_bytes). returncode is None on timeout or spawn failure.
+    """
+    if timeout is None:
+        timeout = TAILSCALE_CMD_TIMEOUT
+    proc = None
+    try:
+        kwargs = {}
+        if stdout is not None:
+            kwargs["stdout"] = stdout
+        if stderr is not None:
+            kwargs["stderr"] = stderr
+        proc = await asyncio.create_subprocess_exec(*cmd, **kwargs)
+        if stdout == asyncio.subprocess.PIPE:
+            stdout_data, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            return proc.returncode, stdout_data
+        await asyncio.wait_for(proc.wait(), timeout=timeout)
+        return proc.returncode, None
+    except asyncio.TimeoutError:
+        logger.error("Timed out running: %s", " ".join(str(part) for part in cmd))
+        await _terminate_process(proc)
+        return None, None
+    except Exception:
+        if proc is not None and proc.returncode is None:
+            await _terminate_process(proc)
+        raise
+
 
 class Plugin:
     async def up(
@@ -54,9 +111,10 @@ class Plugin:
 
             logger.debug(f"Tailscale up with command: {' '.join(cmd_list)}")
 
-            proc = await asyncio.create_subprocess_exec(*cmd_list)
-            await asyncio.wait_for(proc.wait(), timeout=10)
-            return proc.returncode == 0
+            returncode, _ = await _run_tailscale(*cmd_list)
+            if returncode is None:
+                return False
+            return returncode == 0
         except Exception as e:
             logger.error(e, "error")
 
@@ -68,11 +126,13 @@ class Plugin:
             bool: True if the Tailscale connection is successfully brought down, False otherwise.
         """
         try:
-            proc = await asyncio.create_subprocess_exec("tailscale", "down")
-            await asyncio.wait_for(proc.wait(), timeout=10)
-            return True
+            returncode, _ = await _run_tailscale("tailscale", "down")
+            if returncode is None:
+                return False
+            return returncode == 0
         except Exception as e:
             logger.error(e, "error")
+            return False
 
     async def get_tailscale_state(self):
         """
@@ -82,13 +142,14 @@ class Plugin:
             bool: True if the Tailscale connection is active, False otherwise.
         """
         try:
-            proc = await asyncio.create_subprocess_exec(
+            returncode, _ = await _run_tailscale(
                 "tailscale", "status",
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
-            await asyncio.wait_for(proc.wait(), timeout=10)
-            return proc.returncode == 0
+            if returncode is None:
+                return False
+            return returncode == 0
         except Exception as e:
             logger.error(e, "error")
 
@@ -100,12 +161,16 @@ class Plugin:
             str: The IP address of the exit node.
         """
         try:
-            proc = await asyncio.create_subprocess_exec(
+            returncode, stdout = await _run_tailscale(
                 "tailscale", "status",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
             )
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=10)
+            if returncode is None:
+                return None
+            if returncode != 0:
+                logger.error("tailscale status failed with return code %s", returncode)
+                return None
             output = stdout.decode()
             lines = [elem for elem in output.splitlines() if len(elem) != 0]
             ip_pattern = r"\b(?:\d{1,3}\.){3}\d{1,3}\b"
@@ -127,12 +192,16 @@ class Plugin:
             dict: A dictionary containing the name and status of Tailscale devices.
         """
         try:
-            proc = await asyncio.create_subprocess_exec(
+            returncode, stdout = await _run_tailscale(
                 "tailscale", "status",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
             )
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=10)
+            if returncode is None:
+                return None
+            if returncode != 0:
+                logger.error("tailscale status failed with return code %s", returncode)
+                return None
             output = stdout.decode()
             lines = [elem for elem in output.splitlines() if len(elem) != 0]
             output_dict = {
